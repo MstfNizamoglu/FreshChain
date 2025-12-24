@@ -1,0 +1,436 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>FreshChain UI (Sepolia)</title>
+
+  <!-- ethers v6 -->
+  <script src="https://cdn.jsdelivr.net/npm/ethers@6.12.1/dist/ethers.umd.min.js"></script>
+
+  <!-- QR Scanner -->
+  <script src="https://unpkg.com/html5-qrcode"></script>
+
+  <!-- QR Generator (demo için) -->
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
+
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 1050px; margin: 22px auto; padding: 0 12px; }
+    .card { border: 1px solid #e0e0e0; border-radius: 14px; padding: 16px; margin: 14px 0; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    label { display:block; margin-top:10px; font-size: 13px; color:#333; }
+    input, select, button { width:100%; padding: 10px; margin-top: 6px; border-radius: 10px; border: 1px solid #ccc; }
+    button { cursor:pointer; border: 1px solid #bbb; background: #fff; }
+    button.primary { font-weight: 600; }
+    pre { background:#f6f6f6; padding: 12px; border-radius: 12px; overflow:auto; white-space: pre-wrap; }
+    .muted { color:#666; font-size: 13px; }
+    .ok { color: #0b7a0b; font-weight: 600; }
+    .err { color: #b00020; font-weight: 600; }
+  </style>
+</head>
+
+<body>
+  <h1>FreshChain – Food Traceability (Sepolia)</h1>
+  <div class="muted">
+    Role tabanlı menü + QR scanner ile Batch geçmişi görüntüleme.
+  </div>
+
+  <div class="card">
+    <h2>1) Wallet Connection</h2>
+    <button id="btnConnect" class="primary">Connect MetaMask</button>
+    <div id="walletInfo" class="muted" style="margin-top:10px;"></div>
+    <div id="netInfo" class="muted"></div>
+  </div>
+
+  <div class="card">
+    <h2>2) Role Selection (Demo Login)</h2>
+    <div class="row">
+      <div>
+        <label>User Type</label>
+        <select id="roleSelect">
+          <option value="ADMIN">Admin</option>
+          <option value="PRODUCER">Producer</option>
+          <option value="TRANSPORTER">Transporter</option>
+          <option value="DISTRIBUTOR">Distributor</option>
+          <option value="RETAILER">Retailer</option>
+          <option value="CUSTOMER">Customer</option>
+        </select>
+      </div>
+      <div>
+        <label>Demo Password (UI only)</label>
+        <input id="demoPass" type="password" placeholder="demo password (optional)" />
+      </div>
+    </div>
+    <button id="btnEnter" class="primary">Enter</button>
+    <div id="roleStatus" class="muted" style="margin-top:10px;"></div>
+  </div>
+
+  <div id="panel" class="card" style="display:none;"></div>
+
+  <div class="card">
+    <h2>Output</h2>
+    <pre id="out">Ready.</pre>
+  </div>
+
+<script>
+  // =========================================================
+  // ✅ 1) PUT YOUR DEPLOYED CONTRACT ADDRESS HERE
+  // =========================================================
+  const CONTRACT_ADDRESS = "0xa721e81b1C55B93E9E3A64cf49e5179a990929A1";
+
+  // =========================================================
+  // ✅ 2) ABI (FreshChain fixed version)
+  // =========================================================
+  const ABI = [
+    "function registerProducer(address) external",
+    "function registerTransporter(address) external",
+    "function registerDistributor(address) external",
+    "function registerRetailer(address) external",
+
+    "function createBatch(uint256,string,uint256) external",
+    "function addSensorData(uint256,int256,int256,string) external",
+    "function transferOwnership(uint256,address) external",
+    "function markAsArrived(uint256,bool) external",
+
+    "function getBatchCore(uint256) external view returns (uint256,string,uint256,address,address,uint8,bool,bool,uint256)",
+    "function getSensorLogCount(uint256) external view returns (uint256)",
+    "function getTransferLogCount(uint256) external view returns (uint256)",
+    "function getSensorLog(uint256,uint256) external view returns (int256,int256,string,uint256,address)",
+    "function getTransferLog(uint256,uint256) external view returns (address,address,uint256,address)"
+  ];
+
+  let provider, signer, contract, userAddress;
+
+  const el = (id) => document.getElementById(id);
+  const out = (msg) => el("out").textContent = msg;
+
+  function mustConnected() {
+    if (!contract) throw new Error("Connect wallet first.");
+    if (CONTRACT_ADDRESS.includes("PASTE_")) throw new Error("Please paste CONTRACT_ADDRESS in code.");
+  }
+
+  async function runTx(txFn) {
+    mustConnected();
+    out("Sending transaction...");
+    const tx = await txFn();
+    out("Tx sent: " + tx.hash + "\nWaiting confirmation...");
+    await tx.wait();
+    out("✅ Confirmed: " + tx.hash);
+  }
+
+  function statusText(code) {
+    return ["None","Created","InTransit","AtDistributor","AtRetailer"][Number(code)] || "Unknown";
+  }
+
+  async function viewFullHistory(batchId) {
+    mustConnected();
+    out("Loading history for batchId=" + batchId + "...");
+
+    // core
+    const core = await contract.getBatchCore(batchId);
+    const [id, productName, quantity, producer, currentOwner, status, arrived, passed, createdAt] = core;
+
+    // sensors
+    const sCount = await contract.getSensorLogCount(batchId);
+    const sensors = [];
+    for (let i = 0; i < Number(sCount); i++) {
+      const s = await contract.getSensorLog(batchId, i);
+      sensors.push({
+        temperature: s[0].toString(),
+        humidity: s[1].toString(),
+        location: s[2],
+        timestamp: s[3].toString(),
+        recorder: s[4]
+      });
+    }
+
+    // transfers
+    const tCount = await contract.getTransferLogCount(batchId);
+    const transfers = [];
+    for (let j = 0; j < Number(tCount); j++) {
+      const tr = await contract.getTransferLog(batchId, j);
+      transfers.push({
+        from: tr[0],
+        to: tr[1],
+        timestamp: tr[2].toString(),
+        signer: tr[3]
+      });
+    }
+
+    // render text
+    let text = "";
+    text += `Batch #${id}\n`;
+    text += `Product: ${productName}\n`;
+    text += `Quantity: ${quantity}\n`;
+    text += `Producer: ${producer}\n`;
+    text += `Current Owner: ${currentOwner}\n`;
+    text += `Status: ${statusText(status)}\n`;
+    text += `ArrivedAtRetailer: ${arrived}\n`;
+    text += `PassedInspection: ${passed}\n`;
+    text += `CreatedAt (unix): ${createdAt}\n\n`;
+
+    text += `--- Sensor Logs (${sensors.length}) ---\n`;
+    sensors.forEach((s, i) => {
+      text += `#${i+1} temp=${s.temperature}C, hum=${s.humidity}, loc=${s.location}, time=${s.timestamp}, by=${s.recorder}\n`;
+    });
+
+    text += `\n--- Ownership Transfers (${transfers.length}) ---\n`;
+    transfers.forEach((t, i) => {
+      text += `#${i+1} ${t.from} -> ${t.to} at ${t.timestamp} (signer=${t.signer})\n`;
+    });
+
+    out(text);
+  }
+
+  function renderPanel(role) {
+    const panel = el("panel");
+    panel.style.display = "block";
+
+    if (role === "ADMIN") {
+      panel.innerHTML = `
+        <h2>Admin Panel</h2>
+        <div class="muted">Register supply chain actors (owner only).</div>
+
+        <label>Producer Address</label><input id="pAddr" placeholder="0x..." />
+        <button id="btnRegP" class="primary">Register Producer</button>
+
+        <label>Transporter Address</label><input id="tAddr" placeholder="0x..." />
+        <button id="btnRegT" class="primary">Register Transporter</button>
+
+        <label>Distributor Address</label><input id="dAddr" placeholder="0x..." />
+        <button id="btnRegD" class="primary">Register Distributor</button>
+
+        <label>Retailer Address</label><input id="rAddr" placeholder="0x..." />
+        <button id="btnRegR" class="primary">Register Retailer</button>
+
+        <div class="muted">Not: Bu işlemler gas harcar.</div>
+      `;
+
+      el("btnRegP").onclick = () => runTx(() => contract.registerProducer(el("pAddr").value.trim()));
+      el("btnRegT").onclick = () => runTx(() => contract.registerTransporter(el("tAddr").value.trim()));
+      el("btnRegD").onclick = () => runTx(() => contract.registerDistributor(el("dAddr").value.trim()));
+      el("btnRegR").onclick = () => runTx(() => contract.registerRetailer(el("rAddr").value.trim()));
+    }
+
+    if (role === "PRODUCER") {
+      panel.innerHTML = `
+        <h2>Producer Panel</h2>
+        <div class="row">
+          <div>
+            <label>Batch ID</label><input id="batchId" type="number" value="101" />
+          </div>
+          <div>
+            <label>Quantity</label><input id="qty" type="number" value="100" />
+          </div>
+        </div>
+        <label>Product Name</label><input id="pname" value="Tomatoes" />
+
+        <button id="btnCreate" class="primary">Create Batch</button>
+
+        <h3>Transfer to next owner</h3>
+        <label>New Owner Address (Transporter)</label><input id="newOwner" placeholder="0x..." />
+        <button id="btnTransfer" class="primary">Transfer Ownership</button>
+
+        <h3>Quick View</h3>
+        <button id="btnView">View Full History</button>
+      `;
+
+      el("btnCreate").onclick = () => runTx(() =>
+        contract.createBatch(
+          BigInt(el("batchId").value),
+          el("pname").value,
+          BigInt(el("qty").value)
+        )
+      );
+
+      el("btnTransfer").onclick = () => runTx(() =>
+        contract.transferOwnership(BigInt(el("batchId").value), el("newOwner").value.trim())
+      );
+
+      el("btnView").onclick = () => viewFullHistory(BigInt(el("batchId").value));
+    }
+
+    if (role === "TRANSPORTER") {
+      panel.innerHTML = `
+        <h2>Transporter Panel</h2>
+        <label>Batch ID</label><input id="batchId" type="number" value="101" />
+
+        <div class="row">
+          <div>
+            <label>Temperature (-10..40)</label><input id="temp" type="number" value="4" />
+          </div>
+          <div>
+            <label>Humidity (0..40)</label><input id="hum" type="number" value="20" />
+          </div>
+        </div>
+
+        <label>Location</label><input id="loc" value="Bursa" />
+        <button id="btnSensor" class="primary">Add Sensor Data</button>
+
+        <h3>Transfer to Distributor</h3>
+        <label>Distributor Address</label><input id="newOwner" placeholder="0x..." />
+        <button id="btnTransfer" class="primary">Transfer Ownership</button>
+
+        <h3>Quick View</h3>
+        <button id="btnView">View Full History</button>
+      `;
+
+      el("btnSensor").onclick = () => runTx(() =>
+        contract.addSensorData(
+          BigInt(el("batchId").value),
+          BigInt(el("temp").value),
+          BigInt(el("hum").value),
+          el("loc").value
+        )
+      );
+
+      el("btnTransfer").onclick = () => runTx(() =>
+        contract.transferOwnership(BigInt(el("batchId").value), el("newOwner").value.trim())
+      );
+
+      el("btnView").onclick = () => viewFullHistory(BigInt(el("batchId").value));
+    }
+
+    if (role === "DISTRIBUTOR") {
+      panel.innerHTML = `
+        <h2>Distributor Panel</h2>
+        <label>Batch ID</label><input id="batchId" type="number" value="101" />
+
+        <h3>Transfer to Retailer</h3>
+        <label>Retailer Address</label><input id="newOwner" placeholder="0x..." />
+        <button id="btnTransfer" class="primary">Transfer Ownership</button>
+
+        <h3>Quick View</h3>
+        <button id="btnView">View Full History</button>
+      `;
+
+      el("btnTransfer").onclick = () => runTx(() =>
+        contract.transferOwnership(BigInt(el("batchId").value), el("newOwner").value.trim())
+      );
+      el("btnView").onclick = () => viewFullHistory(BigInt(el("batchId").value));
+    }
+
+    if (role === "RETAILER") {
+      panel.innerHTML = `
+        <h2>Retailer Panel</h2>
+        <label>Batch ID</label><input id="batchId" type="number" value="101" />
+
+        <label>Passed Inspection?</label>
+        <select id="insp">
+          <option value="true">true</option>
+          <option value="false">false</option>
+        </select>
+        <button id="btnArrived" class="primary">Mark As Arrived</button>
+
+        <h3>Quick View</h3>
+        <button id="btnView">View Full History</button>
+      `;
+
+      el("btnArrived").onclick = () => runTx(() =>
+        contract.markAsArrived(BigInt(el("batchId").value), el("insp").value === "true")
+      );
+      el("btnView").onclick = () => viewFullHistory(BigInt(el("batchId").value));
+    }
+
+    if (role === "CUSTOMER") {
+      panel.innerHTML = `
+        <h2>Customer Panel</h2>
+        <div class="muted">Customer only reads the history. QR contains only the Batch ID (e.g., 101).</div>
+
+        <label>Batch ID</label><input id="batchId" type="number" value="101" />
+        <button id="btnView" class="primary">View Full History</button>
+
+        <h3>QR Scanner</h3>
+        <div id="qr-reader" style="width: 420px;"></div>
+        <div class="row">
+          <button id="btnStartQR" class="primary">Start QR</button>
+          <button id="btnStopQR">Stop QR</button>
+        </div>
+
+        <h3>Generate QR (Demo)</h3>
+        <div class="row">
+          <div>
+            <label>QR Batch ID</label>
+            <input id="qrBatch" type="number" value="101" />
+            <button id="btnGenQR" class="primary">Generate QR</button>
+          </div>
+          <div>
+            <div id="qrcode" style="display:flex; justify-content:center; align-items:center; min-height:170px;"></div>
+          </div>
+        </div>
+      `;
+
+      el("btnView").onclick = () => viewFullHistory(BigInt(el("batchId").value));
+
+      // QR Scanner
+      let qr;
+      el("btnStartQR").onclick = async () => {
+        mustConnected();
+        qr = new Html5Qrcode("qr-reader");
+        await qr.start(
+          { facingMode: "environment" },
+          { fps: 10, qrbox: 250 },
+          async (decodedText) => {
+            // QR payload must be a number like "101"
+            const trimmed = decodedText.trim();
+            if (!/^\d+$/.test(trimmed)) {
+              out("❌ QR must contain only a numeric Batch ID. Read: " + decodedText);
+              return;
+            }
+            el("batchId").value = trimmed;
+            await viewFullHistory(BigInt(trimmed));
+          }
+        );
+      };
+
+      el("btnStopQR").onclick = async () => {
+        if (qr) await qr.stop();
+      };
+
+      // QR Generator demo
+      el("btnGenQR").onclick = () => {
+        const v = el("qrBatch").value.trim();
+        if (!/^\d+$/.test(v)) { out("QR Batch must be a number."); return; }
+        const box = el("qrcode");
+        box.innerHTML = "";
+        new QRCode(box, { text: v, width: 160, height: 160 });
+        out("✅ QR generated for Batch ID: " + v + "\n(Scan it with your phone / camera)");
+      };
+
+      // generate initial
+      el("btnGenQR").click();
+    }
+  }
+
+  // Connect button
+  el("btnConnect").onclick = async () => {
+    try {
+      if (!window.ethereum) throw new Error("MetaMask not found.");
+
+      provider = new ethers.BrowserProvider(window.ethereum);
+      await provider.send("eth_requestAccounts", []);
+      signer = await provider.getSigner();
+      userAddress = await signer.getAddress();
+
+      // Network info
+      const net = await provider.getNetwork();
+      el("walletInfo").innerHTML = `<span class="ok">Connected:</span> ${userAddress}`;
+      el("netInfo").textContent = `Network: ${net.name} (chainId=${net.chainId}) — Please use Sepolia`;
+
+      contract = new ethers.Contract(CONTRACT_ADDRESS, ABI, signer);
+
+      out("✅ Wallet connected. Now select a role and Enter.");
+    } catch (e) {
+      out("❌ " + (e?.shortMessage || e?.message || e));
+    }
+  };
+
+  // Role enter
+  el("btnEnter").onclick = () => {
+    const role = el("roleSelect").value;
+    el("roleStatus").innerHTML = `Selected role: <b>${role}</b> (Demo password is UI-only)`;
+    renderPanel(role);
+  };
+</script>
+
+</body>
+</html>
